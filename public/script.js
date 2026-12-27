@@ -6,6 +6,19 @@ let selectedRecipient = null;
 let unreadMessages = new Map();
 let lastMessageDate = null;
 
+// === Keep layout height synced to the visible mobile viewport ===
+function updateAppHeight() {
+  const vv = window.visualViewport;
+  if (vv && Math.abs(vv.scale - 1) > 0.01) return;
+  const height = vv ? vv.height : window.innerHeight;
+  document.documentElement.style.setProperty('--app-height', `${height}px`);
+}
+updateAppHeight();
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', updateAppHeight);
+}
+window.addEventListener('resize', updateAppHeight);
+
 // === Helper: Escape HTML to prevent XSS ===
 function escapeHtml(str) {
   return String(str)
