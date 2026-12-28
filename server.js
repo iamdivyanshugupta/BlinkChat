@@ -12,8 +12,8 @@ const io = require('socket.io')(http, {
 });
 
 const path = require('path');
-const sqlite3 = require('sqlite3').verbose();
 const bcrypt = require('bcrypt');
+const db = require('./db');
 
 const PORT = process.env.PORT || 3000;
 const SALT_ROUNDS = 10;
@@ -78,7 +78,7 @@ app.use(express.json());
 
 // ✅ Lightweight Health Check (for UptimeRobot / cron-job.org)
 app.get('/health', (req, res) => {
-  res.status(200).json({ ok: true, uptime: Math.floor(process.uptime()) });
+  res.status(200).json({ ok: true, db: db.getDbMode(), uptime: Math.floor(process.uptime()) });
 });
 
 // ✅ Verify current JWT token
@@ -86,38 +86,7 @@ app.get('/me', authenticateHttp, (req, res) => {
   res.json({ success: true, username: req.user.username });
 });
 
-// SQLite Setup
-const db = new sqlite3.Database('messages.db', (err) => {
-  if (err) return console.error(err.message);
-  console.log('Connected to SQLite');
-});
-
-// ✅ Initialize Tables (Messages & Users)
-db.serialize(() => {
-  db.run(`CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    sender TEXT,
-    recipient TEXT,
-    msg TEXT,
-    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-    read INTEGER DEFAULT 0
-  )`);
-
-  // Migration: add `read` column if it doesn't exist (for existing DBs)
-  db.run(`ALTER TABLE messages ADD COLUMN read INTEGER DEFAULT 0`, (err) => {
-    if (err && !err.message.includes('duplicate column')) {
-      console.error('Migration error:', err.message);
-    }
-  });
-
-  db.run(`CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT UNIQUE,
-    password TEXT
-  )`);
-});
-
-// ✅ Signup (SQLite)
+// ✅ Signup (Turso / libSQL)
 app.post('/signup', authRateLimiter, async (req, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -140,32 +109,28 @@ app.post('/signup', authRateLimiter, async (req, res) => {
 
   try {
     const hashedPassword = await bcrypt.hash(password, SALT_ROUNDS);
-    db.run(`INSERT INTO users (username, password) VALUES (?, ?)`, [username, hashedPassword], function (err) {
-      if (err) {
-        if (err.message.includes('UNIQUE constraint failed')) {
-          return res.status(409).json({ success: false, message: 'Username already exists.' });
-        }
-        return res.status(500).json({ success: false, message: 'Database error.' });
-      }
-      // Issue token on signup
-      const token = jwt.sign({ username }, SECRET_KEY, { expiresIn: '24h' });
-      res.json({ success: true, message: 'User registered successfully.', token, username });
-    });
+    await db.run(`INSERT INTO users (username, password) VALUES (?, ?)`, [username, hashedPassword]);
+    const token = jwt.sign({ username }, SECRET_KEY, { expiresIn: '24h' });
+    res.json({ success: true, message: 'User registered successfully.', token, username });
   } catch (err) {
+    if (String(err?.message || '').includes('UNIQUE constraint failed')) {
+      return res.status(409).json({ success: false, message: 'Username already exists.' });
+    }
+    console.error('Signup error:', err.message);
     res.status(500).json({ success: false, message: 'Server error during signup.' });
   }
 });
 
-// ✅ Login (SQLite + JWT)
-app.post('/login', authRateLimiter, (req, res) => {
+// ✅ Login (Turso / libSQL + JWT)
+app.post('/login', authRateLimiter, async (req, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   if (!username || !password) {
     return res.status(400).json({ success: false, message: 'Username and password are required.' });
   }
 
-  db.get(`SELECT * FROM users WHERE username = ?`, [username], async (err, user) => {
-    if (err) return res.status(500).json({ success: false, message: 'Database error.' });
+  try {
+    const user = await db.queryOne(`SELECT * FROM users WHERE username = ?`, [username]);
     if (!user) return res.status(401).json({ success: false, message: 'Invalid credentials.' });
 
     const match = await bcrypt.compare(password, user.password);
@@ -175,7 +140,10 @@ app.post('/login', authRateLimiter, (req, res) => {
     } else {
       res.status(401).json({ success: false, message: 'Invalid credentials.' });
     }
-  });
+  } catch (err) {
+    console.error('Login error:', err.message);
+    res.status(500).json({ success: false, message: 'Database error.' });
+  }
 });
 
 // Track connected users across multiple devices/tabs: Map<username, Set<socketId>>
@@ -239,55 +207,55 @@ io.on('connection', (socket) => {
   }
   io.emit('online users', getOnlineUsernames());
 
-  socket.on('request chat history', ({ recipient } = {}) => {
+  socket.on('request chat history', async ({ recipient } = {}) => {
     const sender = socket.user.username;
     if (!recipient || typeof recipient !== 'string') return;
 
-    // Step 1: Mark all unread messages FROM recipient→sender as read
-    db.run(
-      `UPDATE messages SET read = 1 WHERE sender = ? AND recipient = ? AND read = 0`,
-      [recipient, sender],
-      function (err) {
-        if (err) return console.error('DB Update Error:', err.message);
+    try {
+      // Step 1: Mark all unread messages FROM recipient→sender as read
+      const updateResult = await db.run(
+        `UPDATE messages SET read = 1 WHERE sender = ? AND recipient = ? AND read = 0`,
+        [recipient, sender]
+      );
 
-        // Notify all of sender's sockets that their messages were read
-        if (this.changes > 0) {
-          emitToUser(recipient, 'messages read', { by: sender });
-        }
-
-        // Step 2: Fetch newest 50 messages AFTER the update, then restore chronological order
-        db.all(
-          `SELECT id, sender, recipient, msg, timestamp, read FROM messages
-           WHERE (sender = ? AND recipient = ?) OR (sender = ? AND recipient = ?)
-           ORDER BY id DESC LIMIT 50`,
-          [sender, recipient, recipient, sender],
-          (err2, rows) => {
-            if (err2) return console.error('DB Query Error:', err2.message);
-            socket.emit('chat history', rows.reverse());
-          }
-        );
+      // Notify all of sender's sockets that their messages were read
+      if (updateResult.changes > 0) {
+        emitToUser(recipient, 'messages read', { by: sender });
       }
-    );
+
+      // Step 2: Fetch newest 50 messages AFTER the update, then restore chronological order
+      const rows = await db.queryAll(
+        `SELECT id, sender, recipient, msg, timestamp, read FROM messages
+         WHERE (sender = ? AND recipient = ?) OR (sender = ? AND recipient = ?)
+         ORDER BY id DESC LIMIT 50`,
+        [sender, recipient, recipient, sender]
+      );
+      socket.emit('chat history', rows.reverse());
+    } catch (err) {
+      console.error('DB Error (request chat history):', err.message);
+    }
   });
 
   // Dedicated event: recipient explicitly marks a message (or all) as read
   // Called when a real-time message arrives and the recipient is already viewing that chat
-  socket.on('mark read', ({ from } = {}) => {
+  socket.on('mark read', async ({ from } = {}) => {
     const reader = socket.user.username;
     if (!from || typeof from !== 'string') return;
-    db.run(
-      `UPDATE messages SET read = 1 WHERE sender = ? AND recipient = ? AND read = 0`,
-      [from, reader],
-      function (err) {
-        if (err) return console.error('DB Update Error (mark read):', err.message);
-        if (this.changes > 0) {
-          emitToUser(from, 'messages read', { by: reader });
-        }
+
+    try {
+      const updateResult = await db.run(
+        `UPDATE messages SET read = 1 WHERE sender = ? AND recipient = ? AND read = 0`,
+        [from, reader]
+      );
+      if (updateResult.changes > 0) {
+        emitToUser(from, 'messages read', { by: reader });
       }
-    );
+    } catch (err) {
+      console.error('DB Update Error (mark read):', err.message);
+    }
   });
 
-  socket.on('private message', ({ recipient, msg } = {}) => {
+  socket.on('private message', async ({ recipient, msg } = {}) => {
     const sender = socket.user.username; // Enforce sender identity
     if (!recipient || typeof recipient !== 'string' || typeof msg !== 'string') return;
     const cleanMsg = msg.trim();
@@ -297,21 +265,22 @@ io.on('connection', (socket) => {
     // UTC timestamp for consistency
     const timestamp = now.toISOString().replace('T', ' ').substring(0, 19);
 
-    db.run(
-      `INSERT INTO messages (sender, recipient, msg, timestamp, read) VALUES (?, ?, ?, ?, 0)`,
-      [sender, recipient, cleanMsg, timestamp],
-      function (err) {
-        if (err) return console.error('DB Insert Error:', err.message);
+    try {
+      const insertResult = await db.run(
+        `INSERT INTO messages (sender, recipient, msg, timestamp, read) VALUES (?, ?, ?, ?, 0)`,
+        [sender, recipient, cleanMsg, timestamp]
+      );
 
-        const payload = { id: this.lastID, sender, recipient, msg: cleanMsg, timestamp, read: 0 };
+      const payload = { id: insertResult.lastID, sender, recipient, msg: cleanMsg, timestamp, read: 0 };
 
-        // Deliver to all active sockets of sender and recipient (keeps Web + Android in sync)
-        emitToUser(sender, 'private message', payload);
-        if (recipient !== sender) {
-          emitToUser(recipient, 'private message', payload);
-        }
+      // Deliver to all active sockets of sender and recipient (keeps Web + Android in sync)
+      emitToUser(sender, 'private message', payload);
+      if (recipient !== sender) {
+        emitToUser(recipient, 'private message', payload);
       }
-    );
+    } catch (err) {
+      console.error('DB Insert Error:', err.message);
+    }
   });
 
   socket.on('typing', ({ recipient } = {}) => {
@@ -345,6 +314,13 @@ io.on('connection', (socket) => {
   }
 });
 
-http.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
+db.initDb()
+  .then(() => {
+    http.listen(PORT, () => {
+      console.log(`Server running on port ${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error('Failed to initialize database:', err);
+    process.exit(1);
+  });
